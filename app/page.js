@@ -10,20 +10,29 @@ import {
   FaCheck,
   FaChevronRight,
   FaCirclePlay,
+  FaCloudArrowUp,
+  FaEye,
+  FaEyeSlash,
   FaFilm,
   FaMagnifyingGlass,
   FaPen,
   FaPlus,
   FaRegClock,
+  FaRightFromBracket,
+  FaRightToBracket,
   FaSliders,
   FaStar,
   FaTrash,
   FaTv,
+  FaUser,
+  FaUserSecret,
   FaWandMagicSparkles,
   FaXmark,
 } from "react-icons/fa6";
 import {
-  getSupabaseAccessToken,
+  ensureSupabaseSession,
+  getSupabaseClient,
+  getSupabaseSession,
   isSupabaseConfigured,
   supabaseApiRequest,
 } from "../lib/supabase";
@@ -150,6 +159,81 @@ const ALERT_OPTIONS = ["On Release Day", "New Season", "Trailer Drop"];
 const OLDEST_ALLOWED_RELEASE = "2026-01-01";
 const MAX_RESULTS_PER_RADAR = 10;
 const MAX_FEED_RESULTS = 24;
+const DEFAULT_NOTIFICATION_MESSAGE = "A new match just landed on your radar";
+
+// Marks an account whose default radars have already been created once.
+const SEEDED_FLAG = "reelradar_seeded";
+const LOCAL_SCOPE = "local";
+const LEGACY_STORAGE_KEYS = [
+  "reel-radar-radars",
+  "reel-radar-notifications",
+  "reel-radar-deleted-radars",
+];
+
+/* ---------- Local cache helpers (scoped per user id) ---------- */
+
+function cacheKey(kind, scope) {
+  return `reel-radar:${scope}:${kind}`;
+}
+
+function isValidRadar(radar) {
+  return Boolean(radar) && typeof radar.id === "string" && typeof radar.name === "string";
+}
+
+function parseStored(key) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function toCache(radars, notifications) {
+  return {
+    radars: Array.isArray(radars) ? radars.filter(isValidRadar) : null,
+    notifications: Array.isArray(notifications) ? notifications : [],
+  };
+}
+
+function readLocalCache(scope) {
+  return toCache(
+    parseStored(cacheKey("radars", scope)),
+    parseStored(cacheKey("notifications", scope)),
+  );
+}
+
+function writeLocalCache(scope, radars, notifications) {
+  window.localStorage.setItem(cacheKey("radars", scope), JSON.stringify(radars));
+  window.localStorage.setItem(cacheKey("notifications", scope), JSON.stringify(notifications));
+}
+
+function clearLocalCache(scope) {
+  try {
+    window.localStorage.removeItem(cacheKey("radars", scope));
+    window.localStorage.removeItem(cacheKey("notifications", scope));
+  } catch (error) {
+    console.error("Could not clear the local cache:", error);
+  }
+}
+
+// Unscoped keys written by earlier versions of the app.
+function readLegacyCache() {
+  return toCache(
+    parseStored(LEGACY_STORAGE_KEYS[0]),
+    parseStored(LEGACY_STORAGE_KEYS[1]),
+  );
+}
+
+function clearLegacyCache() {
+  try {
+    LEGACY_STORAGE_KEYS.forEach((key) => window.localStorage.removeItem(key));
+  } catch (error) {
+    console.error("Could not clear legacy local data:", error);
+  }
+}
+
+/* ---------- Notification helpers ---------- */
 
 function getAlertKey(item) {
   const radarId = item.radarId || item.radar || "unknown-radar";
@@ -191,6 +275,7 @@ function normalizeNotification(item, radars) {
     rating: item.rating ?? item.vote_average ?? sample?.vote_average ?? 0,
     overview: item.overview || sample?.overview || "",
     posterUrl: item.posterUrl || item.poster || item.poster_path || "",
+    message: item.message || DEFAULT_NOTIFICATION_MESSAGE,
   };
   normalized.release_date = normalized.releaseDate;
   normalized.vote_average = normalized.rating;
@@ -205,15 +290,6 @@ function filterOutOldNotifications(items) {
     const releaseDate = item.releaseDate || item.release_date;
     return !releaseDate || releaseDate >= OLDEST_ALLOWED_RELEASE;
   });
-}
-
-function mergeDefaultRadars(savedRadars) {
-  const epicAdventures = DEFAULT_RADARS.find((radar) => radar.id === "radar-epic-adventures");
-  const hasEpicAdventures = savedRadars.some((radar) =>
-    radar.id === epicAdventures.id ||
-    radar.name?.trim().toLowerCase() === epicAdventures.name.toLowerCase(),
-  );
-  return hasEpicAdventures ? savedRadars : [...savedRadars, epicAdventures];
 }
 
 function radarFromRow(row) {
@@ -240,6 +316,7 @@ function notificationFromRow(row, radars) {
     tmdbId: row.tmdb_id,
     mediaType: row.media_type,
     title: row.title,
+    message: DEFAULT_NOTIFICATION_MESSAGE,
     releaseDate: row.release_date || "",
     rating: Number(row.rating) || 0,
     posterUrl: row.poster_url || "",
@@ -263,7 +340,7 @@ function feedMatchFromResult(radar, item) {
     tmdbId: String(item.id),
     title: item.title || item.name,
     release_date: releaseDate,
-    vote_average: item.vote_average ?? item.rating ?? 0,
+    vote_average: Number(item.vote_average ?? item.rating ?? 0) || 0,
     media_type: item.media_type || item.mediaType || item.type,
     posterUrl,
     poster: posterUrl,
@@ -286,7 +363,7 @@ function notificationFromResult(radar, item) {
     tmdbId: String(item.tmdbId || item.id),
     mediaType: item.mediaType || item.type || item.media_type,
     title: item.title || item.name,
-    message: "A new match just landed on your radar",
+    message: DEFAULT_NOTIFICATION_MESSAGE,
     radar: radar.name,
     createdAt: new Date().toISOString(),
     posterUrl,
@@ -316,6 +393,7 @@ function mergeNotificationMetadata(preferred, other) {
   }
   merged.read = Boolean(preferred.read || other.read);
   merged.createdAt = preferred.createdAt || other.createdAt;
+  merged.dbId = preferred.dbId || other.dbId;
   return normalizeNotification(merged, []);
 }
 
@@ -350,13 +428,61 @@ function countNewNotifications(existing, incoming) {
   return [...newKeys].filter((key) => !knownKeys.has(key)).length;
 }
 
+/* ---------- Feed helpers ---------- */
+
+// Round-robin across radars so every radar is represented before the feed is sliced.
+function interleaveByRadar(groups) {
+  const interleaved = [];
+  const longest = Math.max(0, ...groups.map((group) => group.length));
+  for (let index = 0; index < longest; index += 1) {
+    for (const group of groups) {
+      if (index < group.length) interleaved.push(group[index]);
+    }
+  }
+  return interleaved;
+}
+
+// Collapse the same title matched by several radars into one card for the "all" feed.
+function dedupeFeedMatches(items) {
+  const byKey = new Map();
+  for (const item of items) {
+    const key = `${item.media_type}-${item.tmdbId}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...item, matchedRadars: [item.radar], radarLabel: item.radar });
+      continue;
+    }
+    if (!existing.matchedRadars.includes(item.radar)) {
+      existing.matchedRadars.push(item.radar);
+      existing.radarLabel = `${existing.matchedRadars[0]} +${existing.matchedRadars.length - 1}`;
+    }
+  }
+  return [...byKey.values()];
+}
+
+/* ---------- Formatting helpers ---------- */
+
 function formatDate(date) {
   if (!date) return "Date TBA";
-  return new Date(`${date}T12:00:00`).toLocaleDateString("en-US", {
+  const parsed = new Date(`${date}T12:00:00`);
+  if (Number.isNaN(parsed.getTime())) return "Date TBA";
+  return parsed.toLocaleDateString("en-US", {
     month: "short",
     day: "numeric",
     year: "numeric",
   });
+}
+
+function formatRelativeTime(value) {
+  if (!value) return "Recently";
+  const timestamp = new Date(value).getTime();
+  if (!Number.isFinite(timestamp)) return "Recently";
+  const elapsedMinutes = Math.max(0, Math.floor((Date.now() - timestamp) / 60000));
+  if (elapsedMinutes < 1) return "Just now";
+  if (elapsedMinutes < 60) return `${elapsedMinutes}m ago`;
+  const elapsedHours = Math.floor(elapsedMinutes / 60);
+  if (elapsedHours < 24) return `${elapsedHours}h ago`;
+  return `${Math.floor(elapsedHours / 24)}d ago`;
 }
 
 function mediaLabel(format) {
@@ -365,27 +491,23 @@ function mediaLabel(format) {
   return "Movies & TV";
 }
 
+const TV_GENRE_NAMES = {
+  10759: "Action & Adventure",
+  10765: "Sci-Fi & Fantasy",
+  10768: "War & Politics",
+};
+
 function getGenreLabel(item) {
   const genreIds = item.genre_ids || item.genres || [];
   const genreId = genreIds[0];
-  const tvGenreNames = {
-    10759: "Action & Adventure",
-    10765: "Sci-Fi & Fantasy",
-    10768: "War & Politics",
-  };
-  return GENRES.find((genre) => genre.id === genreId)?.name || tvGenreNames[genreId] || "Genre match";
+  return GENRES.find((genre) => genre.id === genreId)?.name || TV_GENRE_NAMES[genreId] || "Genre match";
 }
 
 function getGenreNames(item) {
-  const tvGenreNames = {
-    10759: "Action & Adventure",
-    10765: "Sci-Fi & Fantasy",
-    10768: "War & Politics",
-  };
   return (item.genre_ids || item.genres || [])
     .map((genre) => {
       const id = typeof genre === "object" ? genre.id : genre;
-      return GENRES.find((candidate) => candidate.id === id)?.name || tvGenreNames[id];
+      return GENRES.find((candidate) => candidate.id === id)?.name || TV_GENRE_NAMES[id];
     })
     .filter(Boolean)
     .slice(0, 4);
@@ -408,7 +530,29 @@ function posterStyle(item, index) {
   };
 }
 
-function InterestModal({ radar, onClose, onSave }) {
+/* ---------- Supabase helpers ---------- */
+
+async function fetchRemoteState(userId) {
+  const [radarData, notificationData] = await Promise.all([
+    supabaseApiRequest("/api/radars", {}, { expectedUserId: userId }),
+    supabaseApiRequest("/api/notifications", {}, { expectedUserId: userId }),
+  ]);
+  return {
+    storedRadars: (radarData.radars || []).map(radarFromRow),
+    notificationRows: notificationData.notifications || [],
+  };
+}
+
+function postRadar(radar, userId) {
+  return supabaseApiRequest("/api/radars", {
+    method: "POST",
+    body: JSON.stringify(radar),
+  }, { expectedUserId: userId });
+}
+
+/* ---------- Modals ---------- */
+
+function InterestModal({ radar, onClose, onSave, isSaving = false, saveError = "" }) {
   const [name, setName] = useState(radar?.name || "");
   const [format, setFormat] = useState(radar?.format || "both");
   const [genres, setGenres] = useState(radar?.genres || []);
@@ -423,10 +567,11 @@ function InterestModal({ radar, onClose, onSave }) {
 
   function submit(event) {
     event.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || isSaving) return;
     onSave({
       id: radar?.id || `radar-${Date.now()}`,
       name: name.trim(),
+      isActive: radar ? radar.isActive !== false : true,
       format,
       genres,
       excludedGenres,
@@ -570,14 +715,185 @@ function InterestModal({ radar, onClose, onSave }) {
             </div>
           </div>
 
-          <button className="primary-button w-full justify-center" type="submit">
-            <FaWandMagicSparkles /> {radar ? "Save changes" : "Create my radar"}
+          {saveError && (
+            <p className="rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-200" role="alert">
+              {saveError}
+            </p>
+          )}
+
+          <button className="primary-button w-full justify-center" disabled={isSaving} type="submit">
+            {isSaving
+              ? <><FaArrowRotateRight className="spin" /> Saving…</>
+              : <><FaWandMagicSparkles /> {radar ? "Save changes" : "Create my radar"}</>}
           </button>
         </form>
       </section>
     </div>
   );
 }
+
+function AuthModal({ isAnonymous, onClose, onSignIn, onSignUp }) {
+  const [mode, setMode] = useState(isAnonymous ? "signup" : "signin");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [isBusy, setIsBusy] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+
+  function switchMode(nextMode) {
+    setMode(nextMode);
+    setShowPassword(false);
+    setError("");
+    setNotice("");
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    setError("");
+    setNotice("");
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setError("Enter your email address.");
+      return;
+    }
+    if (password.length < 6) {
+      setError("Your password needs at least 6 characters.");
+      return;
+    }
+
+    setIsBusy(true);
+    try {
+      const result = mode === "signin"
+        ? await onSignIn(trimmedEmail, password)
+        : await onSignUp(trimmedEmail, password);
+      if (result?.notice) {
+        setNotice(result.notice);
+      } else {
+        onClose();
+      }
+    } catch (authError) {
+      setError(authError instanceof Error ? authError.message : "Something went wrong. Please try again.");
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !isBusy && onClose()}>
+      <section
+        className="interest-modal auth-modal w-full max-w-md bg-[#11141b] text-white"
+        aria-labelledby="auth-title"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="flex items-start justify-between gap-5">
+          <div>
+            <p className="eyebrow">Keep your radars everywhere</p>
+            <h2 id="auth-title" className="mt-2 text-3xl font-semibold tracking-tight">
+              {mode === "signin" ? "Welcome back" : "Save your radars"}
+            </h2>
+          </div>
+          <button className="icon-button" onClick={onClose} aria-label="Close dialog" disabled={isBusy}>
+            <FaXmark />
+          </button>
+        </div>
+
+        <div className="segmented-control mt-6" role="tablist" aria-label="Account options">
+          <button
+            aria-selected={mode === "signin"}
+            className={mode === "signin" ? "segment active" : "segment"}
+            onClick={() => switchMode("signin")}
+            role="tab"
+            type="button"
+          >
+            Sign In
+          </button>
+          <button
+            aria-selected={mode === "signup"}
+            className={mode === "signup" ? "segment active" : "segment"}
+            onClick={() => switchMode("signup")}
+            role="tab"
+            type="button"
+          >
+            Create Account
+          </button>
+        </div>
+
+        <p className="mt-4 text-sm leading-relaxed text-white/60">
+          {mode === "signin"
+            ? "Sign in to load your saved radars and alerts."
+            : isAnonymous
+              ? "Your current radars and alerts stay attached to your new account. Nothing to re-create."
+              : "Create an account to sync your radars and get digest emails."}
+        </p>
+
+        <form className="mt-6 space-y-5" onSubmit={submit}>
+          <label className="field-label">
+            Email
+            <input
+              autoComplete="email"
+              autoFocus
+              className="text-input"
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="you@example.com"
+              required
+              type="email"
+              value={email}
+            />
+          </label>
+          <label className="field-label">
+            Password
+            <div className="relative">
+              <input
+                autoComplete={mode === "signin" ? "current-password" : "new-password"}
+                className="text-input pr-11"
+                minLength={6}
+                onChange={(event) => setPassword(event.target.value)}
+                placeholder={mode === "signin" ? "Your password" : "At least 6 characters"}
+                required
+                type={showPassword ? "text" : "password"}
+                value={password}
+              />
+              <button
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                aria-pressed={showPassword}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-white/60 hover:text-white"
+                onClick={() => setShowPassword((visible) => !visible)}
+                type="button"
+              >
+                {showPassword ? <FaEyeSlash /> : <FaEye />}
+              </button>
+            </div>
+          </label>
+
+          {error && (
+            <p className="rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-200" role="alert">
+              {error}
+            </p>
+          )}
+          {notice && (
+            <p className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200" role="status">
+              {notice}
+            </p>
+          )}
+
+          <button className="primary-button w-full justify-center" disabled={isBusy} type="submit">
+            {isBusy ? (
+              <><FaArrowRotateRight className="spin" /> {mode === "signin" ? "Signing in…" : "Creating account…"}</>
+            ) : mode === "signin" ? (
+              <><FaRightToBracket /> Sign In</>
+            ) : (
+              <><FaCloudArrowUp /> Create Account</>
+            )}
+          </button>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+/* ---------- Page ---------- */
 
 export default function Home() {
   const [radars, setRadars] = useState(DEFAULT_RADARS);
@@ -601,102 +917,85 @@ export default function Home() {
   const [statusMessage, setStatusMessage] = useState("");
   const [search, setSearch] = useState("");
   const [radarsLoaded, setRadarsLoaded] = useState(false);
+  // "supabase" only while a Supabase session has been loaded for the current user.
+  // It is never flipped by a failed write; only a failed load or a sign-out changes it.
   const [persistenceMode, setPersistenceMode] = useState("local");
+  // Which user's browser cache we may write to. null means "don't write" (mid-transition
+  // or read-only fallback), so placeholder data can never overwrite a real cache.
+  const [storageScope, setStorageScope] = useState(null);
+  const [authUser, setAuthUser] = useState(null);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [isAuthBusy, setIsAuthBusy] = useState(false);
+  const [isSavingRadar, setIsSavingRadar] = useState(false);
+  const [radarSaveError, setRadarSaveError] = useState("");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const feedRef = useRef(null);
   const autoPlayTrailerRef = useRef(false);
   const initialFetchStartedRef = useRef(false);
+  const initialHydrateStartedRef = useRef(false);
   const checkForMatchesRef = useRef(null);
+  // The user whose data is currently on screen. Every write is tagged with it.
+  const hydratedUserIdRef = useRef(null);
+  // True while signing in/out or reloading, so auth events and writes don't interleave.
+  const transitionRef = useRef(false);
+  // Bumped on every account switch so slow in-flight radar checks can't paint stale data.
+  const generationRef = useRef(0);
+  const pendingRemovalsRef = useRef(new Set());
 
+  const isSignedIn = Boolean(authUser && !authUser.is_anonymous);
+  const pendingEmail = authUser?.is_anonymous ? authUser?.new_email : null;
+
+  // Notice when the session changes underneath us (another tab signed out, or signed in
+  // as someone else) and reload from Supabase instead of showing the wrong account.
   useEffect(() => {
-    let cancelled = false;
-    let loadedRadars = DEFAULT_RADARS;
-    let localNotifications = [];
+    const client = getSupabaseClient();
+    if (!client) return undefined;
 
-    try {
-      const savedRadars = window.localStorage.getItem("reel-radar-radars");
-      const savedNotifications = window.localStorage.getItem("reel-radar-notifications");
-      const parsedRadars = savedRadars ? JSON.parse(savedRadars) : null;
-      loadedRadars = Array.isArray(parsedRadars)
-        ? mergeDefaultRadars(parsedRadars)
-        : DEFAULT_RADARS;
-      setRadars(loadedRadars);
-      if (savedNotifications) {
-        const parsedNotifications = JSON.parse(savedNotifications);
-        if (Array.isArray(parsedNotifications)) {
-          localNotifications = filterOutOldNotifications(
-            deduplicateNotifications(parsedNotifications, loadedRadars),
-          );
-          setNotifications(localNotifications);
-        }
-      }
-    } catch (error) {
-      console.error("Could not load saved Reel Radar data:", error);
-    }
+    const { data } = client.auth.onAuthStateChange((event, session) => {
+      const nextUser = session?.user ?? null;
+      const hydratedId = hydratedUserIdRef.current;
 
-    async function hydrateSupabase() {
-      if (!isSupabaseConfigured) {
-        setPersistenceMode("local");
-        setRadarsLoaded(true);
+      if (nextUser && nextUser.id === hydratedId) {
+        setAuthUser(nextUser);
         return;
       }
+      if (transitionRef.current || !hydratedId) return;
 
-      try {
-        await getSupabaseAccessToken();
-        const [radarData, notificationData] = await Promise.all([
-          supabaseApiRequest("/api/radars"),
-          supabaseApiRequest("/api/notifications"),
-        ]);
-        if (cancelled) return;
-
-        const storedRadars = (radarData.radars || []).map(radarFromRow);
-        const hydratedRadars = mergeDefaultRadars(storedRadars.length ? storedRadars : loadedRadars);
-        const remoteNotifications = (notificationData.notifications || [])
-          .map((item) => notificationFromRow(item, hydratedRadars))
-          .filter(Boolean);
-        const hydratedNotifications = remoteNotifications.length
-          ? remoteNotifications
-          : localNotifications;
-
-        setRadars(hydratedRadars);
-        setNotifications(filterOutOldNotifications(
-          deduplicateNotifications(hydratedNotifications, hydratedRadars),
-        ));
-        setPersistenceMode("supabase");
-
-        const knownRadarIds = new Set(storedRadars.map((radar) => radar.id));
-        await Promise.all(hydratedRadars
-          .filter((radar) => !knownRadarIds.has(radar.id))
-          .map((radar) => supabaseApiRequest("/api/radars", {
-            method: "POST",
-            body: JSON.stringify(radar),
-          })));
-      } catch (error) {
-        console.error("Supabase persistence is unavailable; using local storage:", error);
-        if (!cancelled) {
-          setPersistenceMode("local");
-          setPersistenceWarning(`Supabase persistence is unavailable; changes are saved in this browser only. ${error instanceof Error ? error.message : ""}`.trim());
-        }
-      } finally {
-        if (!cancelled) setRadarsLoaded(true);
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
+        // Never await Supabase calls inside this callback; defer to the next tick.
+        window.setTimeout(() => {
+          void hydrateCurrentSession({ runCheck: true });
+        }, 0);
       }
-    }
-
-    hydrateSupabase();
-    return () => {
-      cancelled = true;
-    };
+    });
+    return () => data.subscription.unsubscribe();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Initial load. With Supabase the account is the source of truth; the browser cache
+  // is only used when Supabase isn't configured.
   useEffect(() => {
-    if (!radarsLoaded) return;
+    if (initialHydrateStartedRef.current) return;
+    initialHydrateStartedRef.current = true;
+    if (!isSupabaseConfigured) {
+      loadLocalOnly();
+      return;
+    }
+    void hydrateCurrentSession({ allowLegacyImport: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Cache the current user's data in the browser, scoped by user id.
+  useEffect(() => {
+    if (!radarsLoaded || !storageScope) return;
     try {
-      window.localStorage.setItem("reel-radar-radars", JSON.stringify(radars));
-      window.localStorage.setItem("reel-radar-notifications", JSON.stringify(notifications));
+      writeLocalCache(storageScope, radars, notifications);
     } catch (error) {
       console.error("Could not save Reel Radar data:", error);
       setApiError("Your browser couldn’t save changes. Check local storage settings.");
     }
-  }, [radars, notifications, radarsLoaded]);
+  }, [radars, notifications, radarsLoaded, storageScope]);
 
   useEffect(() => {
     if (!statusMessage) return undefined;
@@ -747,11 +1046,12 @@ export default function Home() {
     [radars, search],
   );
   const currentRadarFilter = radars.find((radar) => radar.id === activeRadarFilter) || null;
+  const allFeedMatches = useMemo(() => dedupeFeedMatches(matches), [matches]);
   const filteredMatches = useMemo(
     () => currentRadarFilter
-      ? matches.filter((item) => item.radar === currentRadarFilter.name)
-      : matches.slice(0, MAX_FEED_RESULTS),
-    [currentRadarFilter, matches],
+      ? matches.filter((item) => item.radarId === currentRadarFilter.id || item.radar === currentRadarFilter.name)
+      : allFeedMatches.slice(0, MAX_FEED_RESULTS),
+    [allFeedMatches, currentRadarFilter, matches],
   );
   const spotlightMatch = useMemo(() => {
     const artworkMatches = matches.filter((item) => item.backdropUrl || item.posterUrl || item.backdrop || item.poster);
@@ -776,58 +1076,389 @@ export default function Home() {
     }
   }, [activeRadarFilter, activeTab]);
 
-  async function persistSupabase(path, options) {
-    if (persistenceMode !== "supabase") return;
+  /* ----- Loading an account ----- */
+
+  function applyAccountState({ user, radars: nextRadars, notifications: nextNotifications }) {
+    hydratedUserIdRef.current = user.id;
+    setAuthUser(user);
+    setRadars(nextRadars);
+    setNotifications(nextNotifications);
+    setMatches([]);
+    setActiveRadarFilter(null);
+    setNotificationFilter("all");
+    setPersistenceMode("supabase");
+    setPersistenceWarning("");
+    setApiError("");
+    setIsChecking(false);
+    setStorageScope(user.id);
+    setRadarsLoaded(true);
+  }
+
+  // Reads everything from Supabase for whoever is signed in right now.
+  async function loadAccountState({ allowLegacyImport = false, allowSeeding = true } = {}) {
+    const client = getSupabaseClient();
+    const session = await ensureSupabaseSession();
+    if (!client || !session) throw new Error("Supabase is not configured.");
+
+    let user = session.user;
+    const userId = user.id;
+    const { storedRadars, notificationRows } = await fetchRemoteState(userId);
+    let accountRadars = storedRadars;
+
+    // Default radars are seeded exactly once per account, never as a "refill". Once the
+    // flag is set, whatever is in Supabase wins, even if it is empty.
+    // Signing in to an existing account passes allowSeeding: false, so it is loaded exactly
+    // as stored (the flag is still set so a later reload doesn't seed it either).
+    if (!user.user_metadata?.[SEEDED_FLAG]) {
+      if (allowSeeding && storedRadars.length === 0) {
+        const legacy = allowLegacyImport ? readLegacyCache() : null;
+        const seed = (legacy?.radars?.length ? legacy.radars : DEFAULT_RADARS).map((radar) => ({
+          ...radar,
+          isActive: radar.isActive !== false,
+        }));
+        await Promise.all(seed.map((radar) => postRadar(radar, userId)));
+        accountRadars = seed;
+      }
+      const { data: updated, error } = await client.auth.updateUser({ data: { [SEEDED_FLAG]: true } });
+      if (error) console.error("Could not mark the account as seeded:", error);
+      else if (updated?.user) user = updated.user;
+    }
+    if (allowLegacyImport) clearLegacyCache();
+
+    const nextNotifications = filterOutOldNotifications(
+      deduplicateNotifications(
+        notificationRows.map((row) => notificationFromRow(row, accountRadars)).filter(Boolean),
+        accountRadars,
+      ),
+    );
+    return { user, radars: accountRadars, notifications: nextNotifications };
+  }
+
+  // Supabase is configured but unreachable. Show the cached copy read-only and refuse
+  // edits (see persist) instead of accepting changes that would be lost.
+  async function enterOfflineFallback(error) {
+    console.error("Could not load your account from Supabase:", error);
+    let scope = LOCAL_SCOPE;
+    let sessionUser = null;
     try {
-      await supabaseApiRequest(path, options);
+      const session = await getSupabaseSession();
+      sessionUser = session?.user ?? null;
+      if (sessionUser?.id) scope = sessionUser.id;
+    } catch {
+      // No readable session; fall back to the shared local scope.
+    }
+    const cache = readLocalCache(scope);
+    const cachedRadars = cache.radars ?? [];
+
+    hydratedUserIdRef.current = null;
+    setAuthUser(sessionUser);
+    setRadars(cachedRadars);
+    setNotifications(filterOutOldNotifications(deduplicateNotifications(cache.notifications, cachedRadars)));
+    setMatches([]);
+    setActiveRadarFilter(null);
+    setNotificationFilter("all");
+    setPersistenceMode("local");
+    setStorageScope(null);
+    setIsChecking(false);
+    setIsInitialLoading(false);
+    setRadarsLoaded(true);
+    setPersistenceWarning(
+      `We couldn’t load your account, so editing is paused and nothing will be overwritten. ${error instanceof Error ? error.message : ""}`.trim(),
+    );
+  }
+
+  async function loadAndApply(options) {
+    try {
+      applyAccountState(await loadAccountState(options));
+      return true;
     } catch (error) {
-      console.error("Supabase update failed; continuing with local storage:", error);
-      setPersistenceMode("local");
-      setPersistenceWarning(`Could not sync with Supabase; future changes are saved in this browser only. ${error instanceof Error ? error.message : ""}`.trim());
+      await enterOfflineFallback(error);
+      return false;
     }
   }
 
-  function saveRadar(radar) {
+  async function hydrateCurrentSession({ allowLegacyImport = false, runCheck = false } = {}) {
+    transitionRef.current = true;
+    generationRef.current += 1;
+    hydratedUserIdRef.current = null;
+    setStorageScope(null);
+    if (runCheck) setIsInitialLoading(true);
+    try {
+      const loaded = await loadAndApply({ allowLegacyImport });
+      if (loaded && runCheck) setRefreshNonce((value) => value + 1);
+      return loaded;
+    } finally {
+      transitionRef.current = false;
+    }
+  }
+
+  // Only used when Supabase isn't configured at all: a single browser-local profile.
+  function loadLocalOnly() {
+    let cache = readLocalCache(LOCAL_SCOPE);
+    if (!cache.radars) {
+      const legacy = readLegacyCache();
+      if (legacy.radars) cache = legacy;
+    }
+    clearLegacyCache();
+    const loadedRadars = cache.radars ?? DEFAULT_RADARS;
+    setRadars(loadedRadars);
+    setNotifications(filterOutOldNotifications(deduplicateNotifications(cache.notifications, loadedRadars)));
+    setPersistenceMode("local");
+    setStorageScope(LOCAL_SCOPE);
+    setRadarsLoaded(true);
+  }
+
+  async function retrySync() {
+    if (isSyncing) return;
+    setIsSyncing(true);
+    try {
+      await hydrateCurrentSession({ runCheck: true });
+    } finally {
+      setIsSyncing(false);
+    }
+  }
+
+  /* ----- Saving changes ----- */
+
+  function reportError(prefix, error) {
+    console.error(prefix, error);
+    setApiError(`${prefix} ${error instanceof Error ? error.message : ""}`.trim());
+  }
+
+  // Awaits a write to Supabase for the user on screen. When sync isn't available the
+  // change is refused with an error rather than kept in memory and lost on sign-out.
+  async function persist(path, options) {
+    if (!isSupabaseConfigured) return;
+    const userId = hydratedUserIdRef.current;
+    if (persistenceMode !== "supabase" || !userId || transitionRef.current) {
+      throw new Error("Your account isn’t connected right now, so this change wasn’t saved. Use “Retry sync”, then try again.");
+    }
+    await supabaseApiRequest(path, options, { expectedUserId: userId });
+  }
+
+  async function saveRadar(radar) {
+    if (isSavingRadar) return;
+    const owner = hydratedUserIdRef.current;
     const savedRadar = { ...radar, isActive: radar.isActive !== false };
-    setRadars((current) => editingRadar
+    setRadarSaveError("");
+    setIsSavingRadar(true);
+    try {
+      await persist("/api/radars", { method: "POST", body: JSON.stringify(savedRadar) });
+    } catch (error) {
+      console.error("Couldn’t save the radar:", error);
+      setRadarSaveError(`Couldn’t save your radar. ${error instanceof Error ? error.message : ""}`.trim());
+      setIsSavingRadar(false);
+      return;
+    }
+    setIsSavingRadar(false);
+    if (hydratedUserIdRef.current !== owner) return;
+
+    setRadars((current) => current.some((item) => item.id === savedRadar.id)
       ? current.map((item) => item.id === savedRadar.id ? savedRadar : item)
       : [savedRadar, ...current]);
-    void persistSupabase("/api/radars", {
-      method: "POST",
-      body: JSON.stringify(savedRadar),
-    });
     setEditingRadar(null);
     setIsModalOpen(false);
   }
 
-  function removeRadar(id) {
-    setRadars((current) => current.filter((radar) => radar.id !== id));
+  async function removeRadar(id) {
+    if (pendingRemovalsRef.current.has(id)) return;
+    pendingRemovalsRef.current.add(id);
+    const owner = hydratedUserIdRef.current;
+    try {
+      await persist(`/api/radars?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+    } catch (error) {
+      reportError("Couldn’t delete that radar.", error);
+      return;
+    } finally {
+      pendingRemovalsRef.current.delete(id);
+    }
+    if (hydratedUserIdRef.current !== owner) return;
+
+    setRadars((current) => current.filter((item) => item.id !== id));
     setNotifications((current) => current.filter((item) => item.radarId !== id));
-    void persistSupabase(`/api/radars?id=${encodeURIComponent(id)}`, { method: "DELETE" });
-    if (activeRadarFilter === id) setActiveRadarFilter(null);
+    setMatches((current) => current.filter((item) => item.radarId !== id));
+    setActiveRadarFilter((current) => (current === id ? null : current));
   }
 
-  function markAllRead() {
+  async function markAllRead() {
+    const owner = hydratedUserIdRef.current;
+    try {
+      await persist("/api/notifications", {
+        method: "PATCH",
+        body: JSON.stringify({ markAll: true }),
+      });
+    } catch (error) {
+      reportError("Couldn’t mark your alerts as read.", error);
+      return;
+    }
+    if (hydratedUserIdRef.current !== owner) return;
     setNotifications((current) => current.map((item) => ({ ...item, read: true })));
-    void persistSupabase("/api/notifications", {
-      method: "PATCH",
-      body: JSON.stringify({ markAll: true }),
-    });
   }
 
-  function clearNotifications() {
+  async function clearNotifications() {
+    const owner = hydratedUserIdRef.current;
+    try {
+      await persist("/api/notifications", { method: "DELETE" });
+    } catch (error) {
+      reportError("Couldn’t clear your alerts.", error);
+      return;
+    }
+    if (hydratedUserIdRef.current !== owner) return;
     setNotifications([]);
-    void persistSupabase("/api/notifications", { method: "DELETE" });
   }
 
-  function markNotificationRead(id) {
+  // Marks read instantly and rolls back if Supabase rejects the update.
+  async function markNotificationRead(id) {
     const notification = notifications.find((item) => item.id === id);
+    if (!notification || notification.read) return;
+    const owner = hydratedUserIdRef.current;
     setNotifications((current) => current.map((item) => item.id === id ? { ...item, read: true } : item));
-    if (notification?.dbId) {
-      void persistSupabase("/api/notifications", {
+    if (!isSupabaseConfigured || !notification.dbId) return;
+
+    try {
+      await persist("/api/notifications", {
         method: "PATCH",
         body: JSON.stringify({ ids: [notification.dbId] }),
       });
+    } catch (error) {
+      if (hydratedUserIdRef.current === owner) {
+        setNotifications((current) => current.map((item) => item.id === id ? { ...item, read: false } : item));
+      }
+      reportError("Couldn’t mark that alert as read.", error);
+    }
+  }
+
+  /* ----- Accounts ----- */
+
+  async function handleSignUp(email, password) {
+    const client = getSupabaseClient();
+    if (!client) throw new Error("Accounts aren’t available because Supabase isn’t configured.");
+
+    const session = await getSupabaseSession();
+    if (session?.user?.is_anonymous) {
+      // Upgrading the guest in place keeps the same user_id, so every radar stays attached.
+      const { data, error } = await client.auth.updateUser({ email, password });
+      if (error) throw error;
+      setAuthUser(data.user);
+      const awaitingConfirmation = !data.user?.email || Boolean(data.user?.new_email);
+      if (awaitingConfirmation) {
+        return {
+          notice: `Check ${email} for a confirmation link. Your radars are already saved and will stay attached once you confirm.`,
+        };
+      }
+      setStatusMessage(`Account created. Your radars are now synced to ${data.user.email}.`);
+      return null;
+    }
+
+    // No guest session to upgrade: create a standalone account and load it.
+    transitionRef.current = true;
+    try {
+      const { data, error } = await client.auth.signUp({ email, password });
+      if (error) throw error;
+      if (!data.session) {
+        return { notice: `Check ${email} for a confirmation link, then sign in.` };
+      }
+      generationRef.current += 1;
+      hydratedUserIdRef.current = null;
+      setStorageScope(null);
+      setIsInitialLoading(true);
+      const loaded = await loadAndApply({});
+      if (loaded) {
+        setStatusMessage(`Account created. Welcome, ${data.user.email}.`);
+        setRefreshNonce((value) => value + 1);
+      }
+      return null;
+    } finally {
+      transitionRef.current = false;
+    }
+  }
+
+  async function handleSignIn(email, password) {
+    const client = getSupabaseClient();
+    if (!client) throw new Error("Accounts aren’t available because Supabase isn’t configured.");
+
+    // Remember which guest (if any) is on screen so only that guest's browser cache is wiped.
+    const guestSession = await getSupabaseSession();
+    const guestUserId = guestSession?.user?.is_anonymous ? guestSession.user.id : null;
+
+    // Our own load below replaces the SIGNED_IN listener's reload, so mute it first.
+    transitionRef.current = true;
+    try {
+      const { data, error } = await client.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+
+      // Guest data stays separate from the account: nothing is copied, merged or seeded.
+      // Drop the in-memory guest state and the guest's browser cache.
+      generationRef.current += 1;
+      hydratedUserIdRef.current = null;
+      setStorageScope(null);
+      if (guestUserId && guestUserId !== data.user.id) clearLocalCache(guestUserId);
+      clearLegacyCache();
+      setRadars([]);
+      setNotifications([]);
+      setMatches([]);
+      setActiveRadarFilter(null);
+      setNotificationFilter("all");
+      setIsInitialLoading(true);
+
+      // Load strictly what Supabase already holds for this user id.
+      const loaded = await loadAndApply({ allowSeeding: false });
+      if (loaded) {
+        setStatusMessage(`Signed in as ${data.user.email}.`);
+        setRefreshNonce((value) => value + 1);
+      }
+      return null;
+    } finally {
+      transitionRef.current = false;
+    }
+  }
+
+  async function handleSignOut() {
+    const client = getSupabaseClient();
+    if (!client || isAuthBusy) return;
+    setIsAuthBusy(true);
+    const previousUserId = hydratedUserIdRef.current;
+    transitionRef.current = true;
+
+    try {
+      const { error } = await client.auth.signOut();
+      if (error) throw error;
+    } catch (error) {
+      transitionRef.current = false;
+      // The session may or may not still be valid; resync with whatever remains.
+      await hydrateCurrentSession({ runCheck: false });
+      reportError("Couldn’t sign out.", error);
+      setIsAuthBusy(false);
+      return;
+    }
+
+    try {
+      generationRef.current += 1;
+      hydratedUserIdRef.current = null;
+      setStorageScope(null);
+      if (previousUserId) clearLocalCache(previousUserId);
+      clearLegacyCache();
+
+      setIsDrawerOpen(false);
+      setPreviewItem(null);
+      setAuthUser(null);
+      setRadars([]);
+      setNotifications([]);
+      setMatches([]);
+      setActiveRadarFilter(null);
+      setNotificationFilter("all");
+      setIsInitialLoading(true);
+
+      // Start a fresh guest. loadAndApply seeds default radars only into that new guest,
+      // and an untouched default set is never migrated on the next sign-in.
+      const loaded = await loadAndApply({});
+      if (loaded) {
+        setStatusMessage("Signed out. You’re browsing as a guest.");
+        setRefreshNonce((value) => value + 1);
+      }
+    } finally {
+      transitionRef.current = false;
+      setIsAuthBusy(false);
     }
   }
 
@@ -847,12 +1478,28 @@ export default function Home() {
     setPreviewItem(null);
   }
 
-  async function checkForMatches({ initialLoad = false } = {}) {
-    if (!radars.length || isChecking) return;
+  function openNotificationFromDrawer(item) {
+    markNotificationRead(item.id);
+    setIsDrawerOpen(false);
+    openPreview(item);
+  }
+
+  async function checkForMatches({ initialLoad = false, force = false } = {}) {
+    if (isChecking && !force) return;
+    if (!radars.length) {
+      setMatches([]);
+      setIsInitialLoading(false);
+      return;
+    }
+
+    const generation = generationRef.current;
+    const isStale = () => generation !== generationRef.current;
+    const owner = hydratedUserIdRef.current;
     setIsChecking(true);
     if (initialLoad) setIsInitialLoading(true);
     setApiError("");
     setStatusMessage("");
+    const accountEmail = isSignedIn ? authUser?.email || null : null;
     try {
       async function fetchDirectMatches() {
         return Promise.all(radars.filter((radar) => radar.isActive !== false).map(async (radar) => {
@@ -875,33 +1522,36 @@ export default function Home() {
         try {
           data = await supabaseApiRequest("/api/radar-check", {
             method: "POST",
-            body: JSON.stringify({ radars }),
-          });
+            body: JSON.stringify({ radars, email: accountEmail }),
+          }, { expectedUserId: owner });
         } catch (error) {
-          console.error("Supabase radar check failed; checking with local storage fallback:", error);
-          setPersistenceMode("local");
-          setPersistenceWarning(`Supabase radar check failed; matches are being checked locally. ${error instanceof Error ? error.message : ""}`.trim());
-          data = { mode: "local", matches: await fetchDirectMatches() };
+          if (isStale()) return;
+          // A failed radar check says nothing about whether saving works, so the sync
+          // mode is left alone. Matches are shown, but no unsynced alerts are created.
+          console.error("Supabase radar check failed; showing live matches without saving alerts:", error);
+          setPersistenceWarning(`The radar check couldn’t reach the server, so these matches are shown without saving alerts. ${error instanceof Error ? error.message : ""}`.trim());
+          data = { mode: "direct", matches: await fetchDirectMatches() };
         }
       } else if (isSupabaseConfigured) {
-        data = { mode: "local", matches: await fetchDirectMatches() };
+        data = { mode: "direct", matches: await fetchDirectMatches() };
       } else {
         const response = await fetch("/api/radar-check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ radars }),
+          body: JSON.stringify({ radars, email: accountEmail }),
         });
         data = await response.json();
         if (!response.ok) throw new Error(data.error || "Could not run the radar check.");
       }
+      if (isStale()) return;
 
       const responses = data.matches || [];
-      const feedMatches = responses.flatMap(({ radar, results }) =>
+      const perRadarMatches = responses.map(({ radar, results }) =>
         results.slice(0, MAX_RESULTS_PER_RADAR)
           .map((item) => feedMatchFromResult(radar, item))
           .filter((item) => item.posterUrl),
       );
-      setMatches(feedMatches);
+      setMatches(interleaveByRadar(perRadarMatches));
       if (initialLoad && responses.length) {
         const mostMatchesRadar = [...responses]
           .sort((a, b) => b.results.length - a.results.length)[0]?.radar;
@@ -916,6 +1566,8 @@ export default function Home() {
         setStatusMessage(data.queuedCount
           ? `${data.queuedCount} new match${data.queuedCount === 1 ? "" : "es"} queued for the single digest email.`
           : "All caught up — no new matches found.");
+      } else if (data.mode === "direct") {
+        setStatusMessage("Showing live matches only. New alerts weren’t saved because your account isn’t connected.");
       } else {
         const incoming = responses.flatMap(({ radar, results }) =>
           results.slice(0, MAX_RESULTS_PER_RADAR).map((item) => notificationFromResult(radar, item)),
@@ -927,11 +1579,14 @@ export default function Home() {
           : "All caught up — no new matches found.");
       }
     } catch (error) {
+      if (isStale()) return;
       console.error("Could not check for new matches:", error);
       setApiError(`${error instanceof Error ? error.message : "TMDB is unavailable."} Live matches could not be loaded.`);
     } finally {
-      setIsChecking(false);
-      if (initialLoad) setIsInitialLoading(false);
+      if (!isStale()) {
+        setIsChecking(false);
+        if (initialLoad) setIsInitialLoading(false);
+      }
     }
   }
 
@@ -942,6 +1597,12 @@ export default function Home() {
     initialFetchStartedRef.current = true;
     checkForMatchesRef.current?.({ initialLoad: true });
   }, [radarsLoaded]);
+
+  // Re-run the radar check after sign in / sign out / reload, once the fresh account has rendered.
+  useEffect(() => {
+    if (!refreshNonce) return;
+    checkForMatchesRef.current?.({ initialLoad: true, force: true });
+  }, [refreshNonce]);
 
   const openNotifications = () => {
     setIsDrawerOpen(true);
@@ -970,7 +1631,7 @@ export default function Home() {
             <button
               className={activeTab === item.value ? "nav-link active" : "nav-link"}
               key={item.value}
-              onClick={() => item.value === "notifications" ? setActiveTab("notifications") : setActiveTab(item.value)}
+              onClick={() => setActiveTab(item.value)}
             >
               {item.label}
               {item.value === "notifications" && unreadCount > 0 && <span className="nav-count">{unreadCount}</span>}
@@ -978,6 +1639,34 @@ export default function Home() {
           ))}
         </nav>
         <div className="header-actions">
+          {isSupabaseConfigured && (isSignedIn ? (
+            <>
+              <span
+                className="hidden max-w-[220px] items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-white/85 md:inline-flex"
+                title={authUser.email}
+              >
+                <FaUser className="shrink-0" />
+                <span className="truncate">{authUser.email}</span>
+              </span>
+              <button className="secondary-button" disabled={isAuthBusy} onClick={handleSignOut}>
+                {isAuthBusy ? <FaArrowRotateRight className="spin" /> : <FaRightFromBracket />}
+                <span>{isAuthBusy ? "Signing out…" : "Sign Out"}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <span
+                className="hidden items-center gap-2 rounded-full border border-amber-300/30 bg-amber-300/10 px-3 py-1.5 text-xs font-semibold text-amber-200 md:inline-flex"
+                title={pendingEmail ? `Confirmation sent to ${pendingEmail}` : "Your radars are saved to a guest account"}
+              >
+                <FaUserSecret className="shrink-0" />
+                {pendingEmail ? "Confirm your email" : "Guest Mode"}
+              </span>
+              <button className="secondary-button" onClick={() => setIsAuthModalOpen(true)}>
+                <FaCloudArrowUp /> <span>Sign In / Sync Account</span>
+              </button>
+            </>
+          ))}
           <button className="header-bell" aria-label={`Notifications, ${unreadCount} unread`} onClick={openNotifications}>
             <FaBell />
             {unreadCount > 0 && <span className="bell-dot" />}
@@ -992,6 +1681,11 @@ export default function Home() {
         {(apiError || persistenceWarning) && (
           <div className="api-notice" role="status">
             <span>{apiError || persistenceWarning}</span>
+            {isSupabaseConfigured && persistenceMode !== "supabase" && (
+              <button className="secondary-button" disabled={isSyncing} onClick={retrySync}>
+                <FaArrowRotateRight className={isSyncing ? "spin" : ""} /> {isSyncing ? "Retrying…" : "Retry sync"}
+              </button>
+            )}
             <button onClick={() => { setApiError(""); setPersistenceWarning(""); }} aria-label="Dismiss message"><FaXmark /></button>
           </div>
         )}
@@ -1022,7 +1716,7 @@ export default function Home() {
                 <h1>{spotlightMatch.title}</h1>
                 <div className="spotlight-meta">
                   <span className="spotlight-date"><FaCalendar /> {formatDate(spotlightMatch.release_date)}</span>
-                  <span className="spotlight-rating"><FaStar /> {Number(spotlightMatch.vote_average).toFixed(1)}</span>
+                  <span className="spotlight-rating"><FaStar /> {Number(spotlightMatch.vote_average || 0).toFixed(1)}</span>
                   <span className="spotlight-type">{mediaLabel(spotlightMatch.media_type)}</span>
                 </div>
                 <p className="spotlight-synopsis">{spotlightMatch.overview || "A new story is finding its way to your watchlist. Your radars are keeping an eye on it."}</p>
@@ -1033,7 +1727,7 @@ export default function Home() {
               </div>
               <div className="hero-stats">
                 <div className="hero-stat"><span className="stat-icon"><FaSliders /></span><b>{radars.length}</b><small>Active Radars</small></div>
-                <div className="hero-stat"><span className="stat-icon"><FaRegClock /></span><b>{matches.length}</b><small>Coming Soon</small></div>
+                <div className="hero-stat"><span className="stat-icon"><FaRegClock /></span><b>{allFeedMatches.length}</b><small>Coming Soon</small></div>
                 <div className="hero-stat"><span className="stat-icon"><FaBell /></span><b>{unreadCount}</b><small>Unread Alerts</small></div>
               </div>
             </section>
@@ -1059,8 +1753,8 @@ export default function Home() {
               </div>
               <div className="notification-bulk-actions">
                 <button className="secondary-button" onClick={markAllRead} disabled={!unreadCount}><FaCheck /> Mark all as read</button>
-                  <button className="clear-all-button" onClick={clearNotifications} disabled={!notifications.length}><FaTrash /> Clear all</button>
-                <button className="primary-button" onClick={checkForMatches} disabled={isChecking || !radars.length}>
+                <button className="clear-all-button" onClick={clearNotifications} disabled={!notifications.length}><FaTrash /> Clear all</button>
+                <button className="primary-button" onClick={() => checkForMatches()} disabled={isChecking || !radars.length}>
                   <FaArrowRotateRight className={isChecking ? "spin" : ""} /> {isChecking ? "Checking…" : "Run Radar Check Now"}
                 </button>
               </div>
@@ -1088,82 +1782,84 @@ export default function Home() {
         ) : (
           <>
             {activeTab === "My Radars" && (
-            <section className="content-section radar-section">
-              <div className="section-heading">
-                <div>
-                  <div className="heading-with-count">
-                    <h2>{activeTab === "Discover Feed" ? "Your radar picks" : "Your interest radars"}</h2>
-                    <span className="count-pill">{radars.length}</span>
+              <section className="content-section radar-section">
+                <div className="section-heading">
+                  <div>
+                    <div className="heading-with-count">
+                      <h2>Your interest radars</h2>
+                      <span className="count-pill">{radars.length}</span>
+                    </div>
+                    <p className="section-subtitle">Every radar is tuned to your kind of story.</p>
                   </div>
-                  <p className="section-subtitle">{activeTab === "Discover Feed" ? "Stories that fit your kind of story." : "Every radar is tuned to your kind of story."}</p>
+                  <div className="section-actions">
+                    <label className="search-box">
+                      <FaMagnifyingGlass />
+                      <input aria-label="Search radars" onChange={(event) => setSearch(event.target.value)} placeholder="Find a radar" value={search} />
+                    </label>
+                    <button className="text-link notification-center-link" onClick={() => setActiveTab("notifications")}>View notifications <FaArrowRight /></button>
+                    <button className="primary-button" onClick={() => setIsModalOpen(true)}><FaPlus /> New radar</button>
+                  </div>
                 </div>
-                <div className="section-actions">
-                  <label className="search-box">
-                    <FaMagnifyingGlass />
-                    <input aria-label="Search radars" onChange={(event) => setSearch(event.target.value)} placeholder="Find a radar" value={search} />
-                  </label>
-                  <button className="text-link notification-center-link" onClick={() => setActiveTab("notifications")}>View notifications <FaArrowRight /></button>
-                  <button className="primary-button" onClick={() => setIsModalOpen(true)}><FaPlus /> New radar</button>
-                </div>
-              </div>
 
-              {visibleRadars.length ? (
-                <div className="radar-grid">
-                  {visibleRadars.map((radar, index) => (
-                    <article
-                      className="radar-card"
-                      key={radar.id}
-                      onClick={() => selectRadar(radar)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          selectRadar(radar);
-                        }
-                      }}
-                      role="group"
-                      tabIndex={0}
-                      style={{ "--radar-accent": radar.color || "#e11d48" }}
-                      aria-label={`Show matches for ${radar.name}`}
-                    >
-                      <div className={`radar-card-art art-${index % 4}`}>
-                        <div className="radar-orbit orbit-one" /><div className="radar-orbit orbit-two" />
-                        <span className="radar-art-icon">{radar.format === "movie" ? <FaFilm /> : radar.format === "tv" ? <FaTv /> : <FaCirclePlay />}</span>
-                        <span className="radar-format">{mediaLabel(radar.format)}</span>
-                        <div className="radar-card-actions">
-                          <button className="radar-menu" aria-label={`Edit ${radar.name}`} onClick={(event) => { event.stopPropagation(); setEditingRadar(radar); setIsModalOpen(true); }} onKeyDown={(event) => event.stopPropagation()}><FaPen /></button>
-                          <button className="radar-menu delete" aria-label={`Delete ${radar.name}`} onClick={(event) => { event.stopPropagation(); removeRadar(radar.id); }} onKeyDown={(event) => event.stopPropagation()}><FaTrash /></button>
+                {visibleRadars.length ? (
+                  <div className="radar-grid">
+                    {visibleRadars.map((radar, index) => (
+                      <article
+                        className="radar-card"
+                        key={radar.id}
+                        onClick={() => selectRadar(radar)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            selectRadar(radar);
+                          }
+                        }}
+                        role="group"
+                        tabIndex={0}
+                        style={{ "--radar-accent": radar.color || "#e11d48" }}
+                        aria-label={`Show matches for ${radar.name}`}
+                      >
+                        <div className={`radar-card-art art-${index % 4}`}>
+                          <div className="radar-orbit orbit-one" /><div className="radar-orbit orbit-two" />
+                          <span className="radar-art-icon">{radar.format === "movie" ? <FaFilm /> : radar.format === "tv" ? <FaTv /> : <FaCirclePlay />}</span>
+                          <span className="radar-format">{mediaLabel(radar.format)}</span>
+                          <div className="radar-card-actions">
+                            <button className="radar-menu" aria-label={`Edit ${radar.name}`} onClick={(event) => { event.stopPropagation(); setEditingRadar(radar); setIsModalOpen(true); }} onKeyDown={(event) => event.stopPropagation()}><FaPen /></button>
+                            <button className="radar-menu delete" aria-label={`Delete ${radar.name}`} onClick={(event) => { event.stopPropagation(); removeRadar(radar.id); }} onKeyDown={(event) => event.stopPropagation()}><FaTrash /></button>
+                          </div>
                         </div>
-                      </div>
-                      <div className="radar-card-body">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="radar-name-wrap"><h3>{radar.name}</h3></div>
-                          <span className="radar-rating"><FaStar /> {Number(radar.minRating).toFixed(1)}+</span>
+                        <div className="radar-card-body">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="radar-name-wrap"><h3>{radar.name}</h3></div>
+                            <span className="radar-rating"><FaStar /> {Number(radar.minRating).toFixed(1)}+</span>
+                          </div>
+                          <div className="radar-genre-list">
+                            {radar.genres.length ? radar.genres.map((id) => GENRES.find((genre) => genre.id === id)?.name).filter(Boolean).map((genre) => <span className="genre-pill" key={genre}>{genre}</span>) : <span className="genre-pill">All genres</span>}
+                            {radar.excludedGenres?.map((id) => GENRES.find((genre) => genre.id === id)?.name).filter(Boolean).slice(0, 1).map((genre) => <span className="genre-pill excluded" key={`exclude-${genre}`}>− {genre}</span>)}
+                          </div>
+                          <div className="radar-card-bottom">
+                            <span className="match-indicator"><i /> Watching</span>
+                            <span className="radar-arrow"><FaArrowRight /></span>
+                          </div>
                         </div>
-                        <div className="radar-genre-list">
-                          {radar.genres.length ? radar.genres.map((id) => GENRES.find((genre) => genre.id === id)?.name).filter(Boolean).map((genre) => <span className="genre-pill" key={genre}>{genre}</span>) : <span className="genre-pill">All genres</span>}
-                          {radar.excludedGenres?.map((id) => GENRES.find((genre) => genre.id === id)?.name).filter(Boolean).slice(0, 1).map((genre) => <span className="genre-pill excluded" key={`exclude-${genre}`}>− {genre}</span>)}
-                        </div>
-                        <div className="radar-card-bottom">
-                          <span className="match-indicator"><i /> Watching</span>
-                          <span className="radar-arrow"><FaArrowRight /></span>
-                        </div>
-                      </div>
-                    </article>
-                  ))}
-                  <button className="add-radar-card" onClick={() => setIsModalOpen(true)}>
-                    <span className="add-radar-icon"><FaPlus /></span>
-                    <span><b>Make room for more</b><small>Create a radar for your next obsession.</small></span>
-                    <FaArrowRight className="add-radar-arrow" />
-                  </button>
-                </div>
-              ) : <EmptyState title="No radars found" copy="Try a different search or create a new interest radar." />}
-            </section>
+                      </article>
+                    ))}
+                    <button className="add-radar-card" onClick={() => setIsModalOpen(true)}>
+                      <span className="add-radar-icon"><FaPlus /></span>
+                      <span><b>Make room for more</b><small>Create a radar for your next obsession.</small></span>
+                      <FaArrowRight className="add-radar-arrow" />
+                    </button>
+                  </div>
+                ) : <EmptyState title="No radars found" copy="Try a different search or create a new interest radar." />}
+              </section>
             )}
 
             <section className="content-section feed-section" id="discover-feed" ref={feedRef}>
               <div className="section-heading feed-heading">
                 <div><p className="eyebrow">FRESH ON YOUR FREQUENCY</p><h2>Coming into focus</h2><p className="section-subtitle">A few things we think you’ll want to know about.</p></div>
-                <button className="text-link" onClick={() => setActiveTab("Discover Feed")}>Explore discover feed <FaArrowRight /></button>
+                {activeTab !== "Discover Feed" && (
+                  <button className="text-link" onClick={() => setActiveTab("Discover Feed")}>Explore discover feed <FaArrowRight /></button>
+                )}
               </div>
               {activeRadarFilter && currentRadarFilter && (
                 <div className="radar-filter-banner">
@@ -1193,7 +1889,7 @@ export default function Home() {
             <section className="check-banner">
               <div className="check-banner-art"><span>✦</span><span>✳</span><span>✦</span></div>
               <div className="check-banner-copy"><p className="eyebrow">DON’T MISS A THING</p><h2>Anything new on your radar?</h2><p>We’ll check your interests and surface anything worth a watch.</p></div>
-              <button className="primary-button" disabled={isChecking || !radars.length} onClick={checkForMatches}>
+              <button className="primary-button" disabled={isChecking || !radars.length} onClick={() => checkForMatches()}>
                 {isChecking ? <FaArrowRotateRight className="spin" /> : <FaWandMagicSparkles />}
                 {isChecking ? "Checking your radars…" : "Run Radar Check Now"}
               </button>
@@ -1204,7 +1900,25 @@ export default function Home() {
         <footer className="page-footer"><span>Made for people who love a good story.</span><span>Powered by your taste <span className="footer-spark">✳</span></span></footer>
       </div>
 
-      {isModalOpen && <InterestModal key={editingRadar?.id || "new"} radar={editingRadar} onClose={() => { setIsModalOpen(false); setEditingRadar(null); }} onSave={saveRadar} />}
+      {isModalOpen && (
+        <InterestModal
+          key={editingRadar?.id || "new"}
+          radar={editingRadar}
+          isSaving={isSavingRadar}
+          saveError={radarSaveError}
+          onClose={() => { setIsModalOpen(false); setEditingRadar(null); setRadarSaveError(""); }}
+          onSave={saveRadar}
+        />
+      )}
+
+      {isAuthModalOpen && (
+        <AuthModal
+          isAnonymous={!isSignedIn}
+          onClose={() => setIsAuthModalOpen(false)}
+          onSignIn={handleSignIn}
+          onSignUp={handleSignUp}
+        />
+      )}
 
       {previewItem && (
         <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && closePreview()}>
@@ -1230,7 +1944,9 @@ export default function Home() {
                 {getGenreNames(previewItem).map((genre) => <span className="preview-genre-pill" key={genre}>{genre}</span>)}
               </div>
               <p className="preview-synopsis">{previewItem.overview || "Keep this title on your radar. We’ll let you know when there’s more to see."}</p>
-              <div className="preview-match"><FaWandMagicSparkles /> Matched by <b>{previewItem.radar || "your interest radars"}</b></div>
+              <div className="preview-match">
+                <FaWandMagicSparkles /> Matched by <b>{previewItem.matchedRadars?.length ? previewItem.matchedRadars.join(", ") : previewItem.radar || "your interest radars"}</b>
+              </div>
               {trailerError && <p className="trailer-error" role="status">{trailerError}</p>}
               <div className="preview-actions">
                 {isTrailerLoading ? (
@@ -1270,11 +1986,13 @@ export default function Home() {
               {unreadCount > 0 && <button onClick={markAllRead}>Mark all as read</button>}
             </div>
             <div className="notification-list">
-              {notifications.length ? notifications.map((item) => <NotificationRow item={item} key={item.id} />) : (
-                <div className="drawer-empty"><span className="empty-bell"><FaBell /></span><h3>Quiet for now</h3><p>When a story matches your taste, you’ll find it here.</p><button className="secondary-button" disabled={isChecking || !radars.length} onClick={checkForMatches}><FaArrowRotateRight className={isChecking ? "spin" : ""} /> Check for matches</button></div>
+              {notifications.length ? notifications.map((item) => (
+                <NotificationRow item={item} key={item.id} onOpen={() => openNotificationFromDrawer(item)} />
+              )) : (
+                <div className="drawer-empty"><span className="empty-bell"><FaBell /></span><h3>Quiet for now</h3><p>When a story matches your taste, you’ll find it here.</p><button className="secondary-button" disabled={isChecking || !radars.length} onClick={() => checkForMatches()}><FaArrowRotateRight className={isChecking ? "spin" : ""} /> Check for matches</button></div>
               )}
             </div>
-            <button className="drawer-check-button" onClick={checkForMatches} disabled={isChecking || !radars.length}><FaArrowRotateRight className={isChecking ? "spin" : ""} /> {isChecking ? "Checking…" : "Check for New Matches"}</button>
+            <button className="drawer-check-button" onClick={() => checkForMatches()} disabled={isChecking || !radars.length}><FaArrowRotateRight className={isChecking ? "spin" : ""} /> {isChecking ? "Checking…" : "Check for New Matches"}</button>
           </aside>
         </div>
       )}
@@ -1282,9 +2000,12 @@ export default function Home() {
   );
 }
 
+/* ---------- Cards and rows ---------- */
+
 function TitleCard({ item, index, onPreview, onWatchTrailer }) {
   const posterUrl = item.posterUrl || item.poster || "";
   const [posterFailed, setPosterFailed] = useState(false);
+  const radarLabel = item.radarLabel || item.radar;
 
   useEffect(() => {
     setPosterFailed(false);
@@ -1323,7 +2044,7 @@ function TitleCard({ item, index, onPreview, onWatchTrailer }) {
           </div>
         )}
         <span className="poster-badge"><FaRegClock /> {getReleaseBadge(item.release_date)}</span>
-        <span className="poster-rating"><FaStar /> {item.vote_average.toFixed(1)}</span>
+        <span className="poster-rating"><FaStar /> {Number(item.vote_average || 0).toFixed(1)}</span>
         <div className="poster-action-overlay">
           <button type="button" onClick={(event) => { event.stopPropagation(); onPreview(); }}>
             <FaCirclePlay /> Preview Details
@@ -1335,12 +2056,12 @@ function TitleCard({ item, index, onPreview, onWatchTrailer }) {
         <div className="poster-overlay">
           {!posterFailed && posterUrl && <span className="poster-title">{item.title}</span>}
           <span className="poster-date">{formatDate(item.release_date)}</span>
-          <span className="poster-radar">{item.radar}</span>
+          <span className="poster-radar">{radarLabel}</span>
         </div>
       </div>
       <div className="title-card-info">
         <div className="flex items-center justify-between gap-2"><h3>{item.title}</h3><span className="media-icon" title={mediaLabel(item.media_type)}>{item.media_type === "movie" ? <FaFilm /> : <FaTv />}</span></div>
-        <p><FaCalendar /> {formatDate(item.release_date)} <span>·</span> <b>{item.radar}</b></p>
+        <p><FaCalendar /> {formatDate(item.release_date)} <span>·</span> <b>{radarLabel}</b></p>
       </div>
     </article>
   );
@@ -1377,25 +2098,38 @@ function NotificationCard({ item, onMarkRead, onPreview }) {
   );
 }
 
-function formatRelativeTime(value) {
-  if (!value) return "Recently";
-  const elapsedMinutes = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 60000));
-  if (!Number.isFinite(elapsedMinutes)) return "Recently";
-  if (elapsedMinutes < 1) return "Just now";
-  if (elapsedMinutes < 60) return `${elapsedMinutes}m ago`;
-  const elapsedHours = Math.floor(elapsedMinutes / 60);
-  if (elapsedHours < 24) return `${elapsedHours}h ago`;
-  return `${Math.floor(elapsedHours / 24)}d ago`;
-}
+function NotificationRow({ item, onOpen }) {
+  const message = item.message && item.message !== DEFAULT_NOTIFICATION_MESSAGE
+    ? item.message
+    : item.radar
+      ? `New match on your ${item.radar} radar`
+      : DEFAULT_NOTIFICATION_MESSAGE;
+  const releaseDate = item.releaseDate || item.release_date;
 
-function NotificationRow({ item }) {
-  const time = new Date(item.createdAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
   return (
-    <article className={item.read ? "notification-row read" : "notification-row"}>
-      <div className="notification-thumb" style={item.poster ? { backgroundImage: `url("${item.poster}")` } : undefined}><FaCirclePlay /></div>
+    <article
+      className={item.read ? "notification-row read" : "notification-row"}
+      onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen();
+        }
+      }}
+      role="button"
+      style={{ cursor: "pointer" }}
+      tabIndex={0}
+      aria-label={`Open ${item.title}`}
+    >
+      <div className="notification-thumb" style={item.poster ? { backgroundImage: `url("${item.poster}")` } : undefined}>
+        {!item.poster && <FaCirclePlay />}
+      </div>
       <div className="notification-copy">
         <div className="notification-title"><b>{item.title}</b>{!item.read && <i />}</div>
-        <p>{item.message}</p><small><span>{item.radar}</span> · {time}</small>
+        <p>{message}</p>
+        <small>
+          <span>{releaseDate ? formatDate(releaseDate) : "Date TBA"}</span> · {formatRelativeTime(item.createdAt)}
+        </small>
       </div>
       <FaChevronRight className="notification-chevron" />
     </article>
