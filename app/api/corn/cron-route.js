@@ -18,9 +18,10 @@ export const maxDuration = 60;
 const USERS_PER_PAGE = 200;
 const MAX_USER_PAGES = 500;
 const USER_CONCURRENCY = 3;
-// Stop starting new users well before maxDuration; whoever is left keeps their pending
-// matches and is picked up by the next run.
-const TIME_BUDGET_MS = 50_000;
+// Stop starting new users well before maxDuration, leaving room for a user already in
+// flight (a Resend send can retry for ~45s in the worst case). Whoever is left keeps
+// their pending matches and is picked up by the next run.
+const TIME_BUDGET_MS = 25_000;
 
 function isAuthorized(request) {
   const expected = Buffer.from(`Bearer ${process.env.CRON_SECRET}`);

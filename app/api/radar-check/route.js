@@ -13,6 +13,8 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// TMDB lookups plus a Resend send (which can retry) can outlast a short default limit.
+export const maxDuration = 60;
 
 export async function POST(request) {
   let body;
