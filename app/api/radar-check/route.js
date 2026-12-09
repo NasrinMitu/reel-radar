@@ -3,74 +3,16 @@ import {
   isSupabaseServerConfigured,
   supabaseErrorResponse,
 } from "../../../lib/supabase-server";
+import {
+  discoverRadar,
+  getAppUrl,
+  radarFromRow,
+  runDigestForUser,
+  toClientNotification,
+} from "../../../lib/digest";
 
-function radarFromRow(row) {
-  return {
-    id: row.id,
-    name: row.name,
-    format: row.format,
-    genres: row.genres || [],
-    excludedGenres: row.excluded_genres || [],
-    tags: row.tags || [],
-    alerts: row.alerts || [],
-    color: row.color,
-    minRating: Number(row.min_rating),
-    isActive: row.is_active,
-  };
-}
-
-function notificationFromMatch(radar, item) {
-  return {
-    user_id: radar.userId,
-    radar_id: radar.id,
-    tmdb_id: String(item.id),
-    media_type: item.media_type,
-    title: item.title || item.name,
-    release_date: item.release_date || item.first_air_date || null,
-    rating: Number(item.vote_average) || 0,
-    poster_url: item.posterUrl || (item.poster_path
-      ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
-      : null),
-    overview: item.overview || "",
-    is_read: false,
-    emailed_at: null,
-  };
-}
-
-function toClientNotification(row, radar) {
-  return {
-    dbId: row.id,
-    radarId: row.radar_id,
-    radar: radar?.name || row.radar_id,
-    tmdbId: row.tmdb_id,
-    mediaType: row.media_type,
-    title: row.title,
-    releaseDate: row.release_date || "",
-    rating: Number(row.rating) || 0,
-    posterUrl: row.poster_url || "",
-    poster: row.poster_url || "",
-    overview: row.overview || "",
-    read: Boolean(row.is_read),
-    createdAt: row.created_at,
-  };
-}
-
-async function discoverRadar(request, radar) {
-  const query = new URLSearchParams({
-    format: radar.format,
-    genres: radar.genres.join(","),
-    withoutGenres: radar.excludedGenres.join(","),
-    tags: radar.tags.join(","),
-    minRating: String(radar.minRating),
-  });
-  const url = new URL(`/api/discover?${query}`, request.url);
-  const response = await fetch(url, { cache: "no-store" });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error || `Could not discover matches for ${radar.name}.`);
-  }
-  return data.results || [];
-}
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 export async function POST(request) {
   let body;
@@ -81,20 +23,20 @@ export async function POST(request) {
   }
   let client = null;
   let userId = null;
+  let user = null;
   let radars;
-  let allRadars;
+  let allRadars = [];
 
   if (isSupabaseServerConfigured()) {
     try {
-      ({ client, userId } = await getAuthenticatedSupabase(request));
+      ({ client, userId, user } = await getAuthenticatedSupabase(request));
       const { data, error } = await client
         .from("radars")
         .select("*")
         .eq("user_id", userId);
       if (error) throw error;
-      const ownedRadars = (data || []).map((row) => ({ ...radarFromRow(row), userId }));
-      radars = ownedRadars.filter((radar) => radar.isActive);
-      allRadars = ownedRadars;
+      allRadars = (data || []).map(radarFromRow);
+      radars = allRadars.filter((radar) => radar.isActive);
     } catch (error) {
       console.error("Could not load radars for radar check:", error);
       return supabaseErrorResponse(error);
@@ -105,87 +47,47 @@ export async function POST(request) {
       : [];
   }
 
-  if (!radars.length && !client) {
-    return Response.json({
-      mode: client ? "supabase" : "local",
-      matches: [],
-      newNotifications: [],
-      queuedCount: 0,
-      digest: [],
-    });
-  }
-
   try {
-    const matches = await Promise.all(radars.map(async (radar) => ({
-      radar,
-      results: await discoverRadar(request, radar),
-    })));
-
+    // Local mode (Supabase not configured): just look up matches. Nothing is stored or emailed.
     if (!client) {
+      const matches = await Promise.all(radars.map(async (radar) => ({
+        radar,
+        results: await discoverRadar(request.url, radar),
+      })));
       return Response.json({
         mode: "local",
         matches,
         newNotifications: [],
         queuedCount: 0,
         digest: [],
+        email: { status: "skipped", reason: "supabase_not_configured" },
       });
     }
 
-    const rows = matches.flatMap(({ radar, results }) =>
-      results.map((item) => notificationFromMatch(radar, item)),
-    );
-    let insertedRows = [];
-    if (rows.length) {
-      const { data, error } = await client
-        .from("notifications")
-        .upsert(rows, {
-          onConflict: "user_id,radar_id,media_type,tmdb_id",
-          ignoreDuplicates: true,
-        })
-        .select("*");
-      if (error) throw error;
-      insertedRows = data || [];
-    }
+    // The recipient is taken from the verified Supabase user, not from body.email, so a
+    // caller can't make the server email an arbitrary address.
+    const outcome = await runDigestForUser({
+      client,
+      userId,
+      user,
+      radars,
+      discover: (radar) => discoverRadar(request.url, radar),
+      appUrl: getAppUrl(request),
+    });
 
-    const { data: pendingRows, error: pendingError } = await client
-      .from("notifications")
-      .select("*")
-      .eq("user_id", userId)
-      .is("emailed_at", null)
-      .order("created_at", { ascending: false });
-    if (pendingError) throw pendingError;
-
-    const radarById = new Map((allRadars || radars).map((radar) => [radar.id, radar]));
-    const digestByRadar = new Map();
-    for (const row of pendingRows || []) {
-      const radar = radarById.get(row.radar_id);
-      if (!radar) continue;
-      const group = digestByRadar.get(row.radar_id) || { radarId: row.radar_id, radar: radar.name, matches: [] };
-      group.matches.push(toClientNotification(row, radar));
-      digestByRadar.set(row.radar_id, group);
-    }
-
-    const processedAt = new Date().toISOString();
-    const pendingIds = (pendingRows || []).map((row) => row.id);
-    if (pendingIds.length) {
-      const { error } = await client
-        .from("notifications")
-        .update({ emailed_at: processedAt })
-        .eq("user_id", userId)
-        .is("emailed_at", null)
-        .in("id", pendingIds);
-      if (error) throw error;
-    }
-
+    const radarById = new Map(allRadars.map((radar) => [radar.id, radar]));
     return Response.json({
       mode: "supabase",
-      matches,
-      newNotifications: insertedRows.map((row) =>
+      matches: outcome.matches,
+      newNotifications: outcome.insertedRows.map((row) =>
         toClientNotification(row, radarById.get(row.radar_id)),
       ),
-      queuedCount: insertedRows.length,
-      digest: [...digestByRadar.values()],
-      processedAt,
+      queuedCount: outcome.insertedRows.length,
+      digest: outcome.delivery.digest,
+      // sent | skipped (guest_mode, email_not_confirmed, resend_not_configured) | failed | none
+      email: outcome.delivery.email,
+      discoverErrors: outcome.discoverErrors,
+      processedAt: outcome.delivery.processedAt,
     });
   } catch (error) {
     console.error("Radar check failed:", error);
